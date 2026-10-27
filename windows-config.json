@@ -47,7 +47,7 @@
     },
 
     "runtime": {
-        "comment": "angleDir: ANGLE の libEGL.dll / libGLESv2.dll / d3dcompiler_47.dll の置き場所。空なら環境変数 KRKRZ_ANGLE_DIR、それも無ければ krkrz_dev の plugin64/ (x86 は plugin/)",
+        "comment": "angleDir: ANGLE の libEGL.dll / libGLESv2.dll / d3dcompiler_47.dll の置き場所。空なら環境変数 KRKRZ_ANGLE_DIR、それも無ければ krkrz_dev の plugin64/",
         "angleDir": ""
     },
 
@@ -82,7 +82,26 @@
         ]
     },
 
+    "checkTool": {
+        "comment": "破損チェックツール (krkrcheck) を exeName の名前で同梱する。publicKey は krkrsign で作った公開鍵 (release.signKey と対)。caption / notice は画面の文言",
+        "enabled": false,
+        "exeName": "ファイル破損チェック",
+        "publicKey": "${PROJECT_DIR}/setup/public.txt",
+        "caption": "",
+        "notice": ""
+    },
+
     "package": {
-        "formats": ["dir", "zip"]
+        "comment": "formats: dir / zip / installer (Inno Setup)。installer.appId はタイトルごとに固定の GUID (変えると上書きで更新できない)",
+        "formats": ["dir", "zip"],
+        "installer": {
+            "appId": "{D2B1E5A0-3C47-4F8E-9A61-7B0C4E2F9D15}",
+            "publisher": "",
+            "url": "",
+            "installMode": "user",
+            "languages": ["japanese", "english"],
+            "desktopIcon": true,
+            "licenseFile": ""
+        }
     }
 }

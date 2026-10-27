@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """krkrz_windows: 吉里吉里Z の Windows 版アプリをビルドしてパッケージにまとめる。
 
-    python tools/krkrz_windows.py all        # build + stage + package
+    python tools/krkrz_windows.py all        # build + stage + sign + package
     python tools/krkrz_windows.py build      # configure/build/install (本体・プラグイン・標準ツール)
     python tools/krkrz_windows.py stage      # リリーサで exe を作り、エンジン一式 + assetPack → package フォルダ
-    python tools/krkrz_windows.py package    # package フォルダ → zip
+    python tools/krkrz_windows.py sign       # Authenticode 署名 → 吉里吉里の .sig を作り直す (証明書があれば)
+    python tools/krkrz_windows.py package    # package フォルダ → zip / インストーラ
     python tools/krkrz_windows.py clean
 
 フォルダの決まり (krkrz_linux / krkrz_android と同じ):
@@ -38,9 +39,9 @@ BUILD_SYSTEM_DIR = Path(__file__).resolve().parent.parent
 # variant → krkrz_dev の KRKRZ_VARIANT
 VARIANTS = {"sdl": "SDL", "win": "WIN"}
 # arch → (vcpkg のアーキテクチャ名, vcvars の対象アーキテクチャ, 本体 exe の名前, プラグインフォルダ)
+# 対象は x64 だけ (x86 は扱わない。arm64 は実機で確かめられるまで保留)
 ARCHS = {
     "x64": ("x64", "x64", "krkrz64.exe", "plugin64"),
-    "x86": ("x86", "x86", "krkrz.exe", "plugin"),
 }
 # ANGLE (OpenGL ES → D3D11) の DLL。krkrz_dev の install には入らない (手動配置) ので外枠が取り込む
 ANGLE_DLLS = ["libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll"]
@@ -85,7 +86,7 @@ class Config:
             sys.exit(f"variant は {' / '.join(VARIANTS)} のどれかです: {self.variant}")
         self.arch = r.get("arch", "x64")
         if self.arch not in ARCHS:
-            sys.exit(f"arch は {' / '.join(ARCHS)} のどれかです (arm64 は未対応): {self.arch}")
+            sys.exit(f"arch は {' / '.join(ARCHS)} だけです (x86 は扱わず、arm64 は未対応): {self.arch}")
         self.vcpkg_arch, self.vcvars_arch, self.engine_exe, self.plugin_dir = ARCHS[self.arch]
         self.build_type = r.get("cmake", {}).get("buildType", "Release")
 
@@ -261,7 +262,7 @@ def run_release(cfg: Config) -> None:
 
 
 def find_angle_dir(cfg: Config):
-    """ANGLE の DLL の置き場所。runtime.angleDir → 環境変数 KRKRZ_ANGLE_DIR → krkrz_dev の plugin64/ (x86 は plugin/)。"""
+    """ANGLE の DLL の置き場所。runtime.angleDir → 環境変数 KRKRZ_ANGLE_DIR → krkrz_dev の plugin64/。"""
     cands = []
     rt = cfg.raw.get("runtime", {}).get("angleDir")
     if rt:
@@ -279,16 +280,69 @@ def find_angle_dir(cfg: Config):
     return None
 
 
+def gen_check_tool(cfg: Config):
+    """checkTool → 破損チェックツール (krkrcheck) を exeName に改名した exe と、同じ名前の .ini。
+
+    krkrcheck は «実行ファイル名.ini» から公開鍵 (PEM) と画面の文言 ([message] caption / notice) を読み、
+    自分のフォルダ以下を検証する。publicKey に吉里吉里2 の «ファイル破損チェックツール.ini» を渡した
+    場合は、caption / notice の指定が無ければそのまま使う。作ったフォルダを返す (同梱しないなら None)。
+    """
+    ct = cfg.raw.get("checkTool", {})
+    out = cfg.generated_dir / "checktool"
+    if out.exists():
+        shutil.rmtree(out)
+    if not ct.get("enabled", False):
+        return None
+    tool = cfg.install_dir / "tools" / "krkrcheck.exe"
+    if not tool.is_file():
+        sys.exit(f"破損チェックツールがありません: {tool} (build で標準ツールも作られます)")
+    key = ct.get("publicKey", "")
+    if not key:
+        sys.exit("checkTool.publicKey (krkrsign で作った公開鍵) を指定してください")
+    key_path = cfg.path(key)
+    if not key_path.is_file():
+        sys.exit(f"checkTool.publicKey がありません: {key_path}")
+    if not cfg.raw.get("release", {}).get("signKey"):
+        logger.warning("checkTool を同梱しますが release.signKey が空です (.sig が無いので何も検証できません)")
+    raw = key_path.read_bytes()
+    try:
+        key_text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        key_text = raw.decode("cp932")   # 旧ツールの ini は Shift_JIS
+    caption = ct.get("caption", "")
+    notice = ct.get("notice", "")
+    if key_path.suffix.lower() == ".ini" and not caption and not notice:
+        ini = key_text
+    else:
+        lines = ["[message]"]
+        if caption:
+            lines.append(f"caption={caption}")
+        if notice:
+            lines.append("notice=" + notice.replace("\r\n", "\n").replace("\n", "[cr]"))
+        ini = "\r\n".join(lines) + "\r\n\r\n" + key_text.strip().replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n"
+    name = ct.get("exeName") or "krkrcheck"
+    out.mkdir(parents=True)
+    shutil.copy2(tool, out / f"{name}.exe")
+    (out / f"{name}.ini").write_bytes(ini.encode("utf-8"))
+    return out
+
+
 def cmd_stage(cfg: Config) -> Path:
     if not (cfg.install_dir / cfg.engine_exe).is_file():
         sys.exit(f"ビルド成果物がありません ({cfg.install_dir / cfg.engine_exe})。先に build を実行してください")
     run_release(cfg)
+    check = gen_check_tool(cfg)
     ap = cfg.raw.get("assetPack", {})
     base = Path(cfg.expand(ap.get("baseFolder", "${PROJECT_DIR}")))
-    # 先勝ち: リリーサの出力 (exe / data.xp3 / .sig) → エンジン一式 → ANGLE → プロジェクトの assetPack。
+    # 先勝ち: リリーサの出力 (exe / data.xp3 / .sig) → 破損チェックツール → エンジン一式 → ANGLE →
+    # プロジェクトの assetPack。
     # エンジン一式からは本体の exe (リリーサが改名して作り直す)・標準ツール・作業用の残骸を除く
     sources = [
         {"type": "mirror", "from": str(cfg.release_dir), "to": ""},
+    ]
+    if check:
+        sources.append({"type": "mirror", "from": str(check), "to": ""})
+    sources += [
         {"type": "mirror", "from": str(cfg.install_dir), "to": "",
          "exclude": [cfg.engine_exe, "tools/**", "savedata/**", "**/*.bak*", "**/*.pdb"]},
     ]
@@ -304,8 +358,291 @@ def cmd_stage(cfg: Config) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# sign (Authenticode → 吉里吉里の .sig の作り直し)
+# ---------------------------------------------------------------------------
+
+def find_signtool():
+    """Windows SDK の signtool.exe。環境変数 SIGNTOOL → PATH → Windows Kits の新しい版。"""
+    if os.environ.get("SIGNTOOL"):
+        p = Path(os.environ["SIGNTOOL"])
+        return p if p.is_file() else None
+    w = shutil.which("signtool")
+    if w:
+        return Path(w)
+    root = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Windows Kits" / "10" / "bin"
+    for d in sorted(root.glob("10.*"), reverse=True):
+        p = d / "x64" / "signtool.exe"
+        if p.is_file():
+            return p
+    return None
+
+
+def authenticode_args():
+    """環境変数の証明書の指定 → signtool sign の引数。指定が無ければ None。
+
+    KRKRZ_SIGN_CERT          証明書ストアの拇印 (SHA1)
+    KRKRZ_SIGN_PFX           .pfx ファイル (KRKRZ_SIGN_PFX_PASSWORD でパスワード)
+    KRKRZ_SIGN_TIMESTAMP_URL タイムスタンプ (RFC 3161) のサーバ。無いと証明書の期限切れで署名が無効になる
+    """
+    thumb = os.environ.get("KRKRZ_SIGN_CERT")
+    pfx = os.environ.get("KRKRZ_SIGN_PFX")
+    if not thumb and not pfx:
+        return None
+    args = ["sign", "/fd", "sha256", "/q"]
+    if thumb:
+        args += ["/sha1", thumb]
+    else:
+        args += ["/f", pfx]
+        if os.environ.get("KRKRZ_SIGN_PFX_PASSWORD"):
+            args += ["/p", os.environ["KRKRZ_SIGN_PFX_PASSWORD"]]
+    ts = os.environ.get("KRKRZ_SIGN_TIMESTAMP_URL")
+    if ts:
+        args += ["/tr", ts, "/td", "sha256"]
+    else:
+        logger.warning("KRKRZ_SIGN_TIMESTAMP_URL が無いのでタイムスタンプを付けません "
+                       "(証明書の期限が切れると署名が無効になります)")
+    return args
+
+
+def _signed_by_trusted(signtool: Path, f: Path) -> bool:
+    """信頼された署名がもう付いているか (d3dcompiler_47.dll など配布元が署名したもの)。"""
+    r = subprocess.run([str(signtool), "verify", "/pa", "/q", str(f)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return r.returncode == 0
+
+
+def _unshare(f: Path) -> None:
+    """stage はハードリンクで置くので、書き換える前に実体を分ける (install / リリーサの出力を書き換えない)。"""
+    if f.stat().st_nlink > 1:
+        tmp = f.with_name(f.name + ".unshare")
+        shutil.copy2(f, tmp)
+        os.replace(tmp, f)
+
+
+def authenticode_sign(cfg: Config, files: list) -> bool:
+    """files に Authenticode 署名を付ける。証明書の指定が無ければ何もしないで False。"""
+    args = authenticode_args()
+    if not args:
+        return False
+    signtool = find_signtool()
+    if not signtool:
+        sys.exit("Authenticode の証明書が指定されていますが signtool.exe が見つかりません "
+                 "(Windows SDK を入れるか、環境変数 SIGNTOOL で場所を指定してください)")
+    targets = [f for f in files if not _signed_by_trusted(signtool, f)]
+    if not targets:
+        return True
+    for f in targets:
+        _unshare(f)
+    # パスワードをログに出さない
+    shown = ["***" if i > 0 and args[i - 1] == "/p" else a for i, a in enumerate(args)]
+    logger.info("run: %s %s (%d files)", signtool, " ".join(shown), len(targets))
+    for i in range(0, len(targets), 50):
+        subprocess.run([str(signtool)] + args + [str(f) for f in targets[i:i + 50]], check=True)
+    return True
+
+
+def resign_kirikiri(cfg: Config) -> None:
+    """Authenticode で書き換えたファイルの吉里吉里の .sig を作り直す (リリーサが作った .sig のあるものだけ)。"""
+    key = cfg.raw.get("release", {}).get("signKey", "")
+    if not key:
+        return
+    tool = cfg.install_dir / "tools" / "krkrsign.exe"
+    if not tool.is_file():
+        sys.exit(f"署名ツールがありません: {tool}")
+    targets = sorted(p.with_suffix("") for p in cfg.package_dir.rglob("*.sig")
+                     if p.with_suffix("").suffix.lower() in (".exe", ".dll"))
+    if targets:
+        for f in targets:
+            _unshare(f.with_name(f.name + ".sig"))
+        _run([tool, "--cli", "sign", f"--key={cfg.path(key)}"] + targets)
+
+
+def cmd_sign(cfg: Config) -> None:
+    if not cfg.package_dir.is_dir():
+        sys.exit("package フォルダがありません。先に stage を実行してください")
+    files = sorted(p for p in cfg.package_dir.rglob("*") if p.suffix.lower() in (".exe", ".dll"))
+    if not authenticode_sign(cfg, files):
+        logger.info("Authenticode の証明書 (KRKRZ_SIGN_CERT / KRKRZ_SIGN_PFX) が無いので署名しません")
+        return
+    # exe を書き換えたので、吉里吉里の .sig を作り直す (順序は Authenticode → .sig)
+    resign_kirikiri(cfg)
+
+
+# ---------------------------------------------------------------------------
 # package
 # ---------------------------------------------------------------------------
+
+# インストーラの画面の言語 → Inno Setup の言語ファイル
+INSTALLER_LANGUAGES = {
+    "japanese": "compiler:Languages\\Japanese.isl",
+    "english": "compiler:Default.isl",
+}
+# インストーラの文言 (言語ごと)。{name} はタイトル名
+INSTALLER_MESSAGES = {
+    "japanese": {
+        "MainComponent": "{name} 本体",
+        "CheckToolComponent": "ファイルの破損チェック",
+    },
+    "english": {
+        "MainComponent": "{name}",
+        "CheckToolComponent": "File corruption check",
+    },
+}
+
+
+def find_iscc():
+    """Inno Setup のコンパイラ (ISCC.exe)。環境変数 ISCC → PATH → 既定のインストール先。"""
+    cands = []
+    if os.environ.get("ISCC"):
+        cands.append(Path(os.environ["ISCC"]))
+    for n in ("iscc", "ISCC"):
+        w = shutil.which(n)
+        if w:
+            cands.append(Path(w))
+    for env in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        root = os.environ.get(env)
+        if not root:
+            continue
+        for ver in ("7", "6"):
+            sub = Path(root) / ("Programs" if env == "LOCALAPPDATA" else "") / f"Inno Setup {ver}" / "ISCC.exe"
+            cands.append(sub)
+    for c in cands:
+        if c.is_file():
+            return c
+    return None
+
+
+def _iss(s: str) -> str:
+    """Inno Setup の値に入れる文字列。{ は定数の始まりなので {{ にする。"""
+    return str(s).replace("{", "{{")
+
+
+def gen_installer_iss(cfg: Config) -> Path:
+    """package.installer → Inno Setup のスクリプト (generated/installer/setup.iss)。"""
+    inst = cfg.raw.get("package", {}).get("installer", {})
+    app_id = inst.get("appId", "").strip()
+    if not app_id:
+        import uuid
+        sys.exit("package.installer.appId (タイトルごとに固定の GUID) を指定してください。"
+                 f"例: \"{{{str(uuid.uuid4()).upper()}}}\" (変えると別のアプリ扱いになり、上書きで更新できません)")
+    if not (app_id.startswith("{") and app_id.endswith("}")):
+        app_id = "{" + app_id + "}"
+    mode = inst.get("installMode", "user")
+    if mode not in ("user", "admin", "ask"):
+        sys.exit(f"package.installer.installMode は user / admin / ask のどれかです: {mode}")
+    save_loc = cfg.raw.get("saveData", {}).get("location", "documents")
+    if save_loc == "exe" and mode == "admin":
+        sys.exit("installMode: admin (Program Files へのインストール) と saveData.location: exe の組み合わせは"
+                 "保存できないので作れません。saveData.location を documents か appdata にしてください")
+    if save_loc == "exe" and mode == "ask":
+        logger.warning("installMode: ask で Program Files を選ばれると、saveData.location: exe では保存できません")
+    langs = inst.get("languages", ["japanese", "english"])
+    for lang in langs:
+        if lang not in INSTALLER_LANGUAGES:
+            sys.exit(f"package.installer.languages は {' / '.join(INSTALLER_LANGUAGES)} から選びます: {lang}")
+
+    exe = f"{cfg.exe_name}.exe"
+    check = cfg.raw.get("checkTool", {})
+    check_name = (check.get("exeName") or "krkrcheck") if check.get("enabled") else None
+    out_name = f"{cfg.exe_name}-{cfg.version}-windows-{cfg.arch}-setup"
+    icon = inst.get("icon") or cfg.raw.get("release", {}).get("icon", "")
+    license_file = inst.get("licenseFile", "")
+    pkg = str(cfg.package_dir)
+
+    L = ["; generated by krkrz_windows.py from windows-config.json — do not edit", "",
+         "[Setup]",
+         f"AppId={_iss(app_id)}",
+         f"AppName={_iss(cfg.name)}",
+         f"AppVersion={_iss(cfg.version)}",
+         f"AppVerName={_iss(cfg.name)} {_iss(cfg.version)}",
+         f"VersionInfoVersion={_file_version(cfg.version)}"]
+    if inst.get("publisher"):
+        L.append(f"AppPublisher={_iss(inst['publisher'])}")
+    if inst.get("url"):
+        L.append(f"AppPublisherURL={_iss(inst['url'])}")
+        L.append(f"AppSupportURL={_iss(inst['url'])}")
+    # {autopf} は利用者ごとのインストールなら %LOCALAPPDATA%\Programs、管理者なら Program Files
+    L += [f"DefaultDirName={{autopf}}\\{_iss(inst.get('dirName') or cfg.name)}",
+          f"DefaultGroupName={_iss(cfg.name)}",
+          "DisableProgramGroupPage=yes",
+          f"UninstallDisplayIcon={{app}}\\{_iss(exe)}",
+          f"OutputDir={cfg.dist_dir}",
+          f"OutputBaseFilename={_iss(out_name)}",
+          "Compression=lzma2/max",
+          "SolidCompression=yes",
+          "WizardStyle=modern",
+          "ArchitecturesAllowed=x64compatible",
+          "ArchitecturesInstallIn64BitMode=x64compatible"]
+    if mode == "user":
+        L.append("PrivilegesRequired=lowest")
+    elif mode == "admin":
+        L.append("PrivilegesRequired=admin")
+    else:
+        L += ["PrivilegesRequired=lowest", "PrivilegesRequiredOverridesAllowed=dialog"]
+    if icon:
+        L.append(f"SetupIconFile={cfg.path(icon)}")
+    if license_file:
+        L.append(f"LicenseFile={cfg.path(license_file)}")
+
+    L += ["", "[Languages]"]
+    for lang in langs:
+        L.append(f'Name: "{lang}"; MessagesFile: "{INSTALLER_LANGUAGES[lang]}"')
+
+    L += ["", "[CustomMessages]"]
+    for lang in langs:
+        for k, v in INSTALLER_MESSAGES[lang].items():
+            L.append(f"{lang}.{k}={_iss(v.format(name=cfg.name))}")
+
+    L += ["", "[Tasks]",
+          'Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"'
+          + ("" if inst.get("desktopIcon", True) else "; Flags: unchecked")]
+
+    if check_name:
+        L += ["", "[Components]",
+              'Name: "main"; Description: "{cm:MainComponent}"; Types: full compact custom; Flags: fixed',
+              'Name: "checktool"; Description: "{cm:CheckToolComponent}"; Types: full']
+
+    L += ["", "[Files]"]
+    if check_name:
+        ex = f"{check_name}.exe,{check_name}.ini"
+        L.append(f'Source: "{pkg}\\*"; Excludes: "{_iss(ex)}"; DestDir: "{{app}}"; '
+                 'Flags: ignoreversion recursesubdirs createallsubdirs; Components: main')
+        for f in (f"{check_name}.exe", f"{check_name}.ini"):
+            L.append(f'Source: "{pkg}\\{_iss(f)}"; DestDir: "{{app}}"; Flags: ignoreversion; Components: checktool')
+    else:
+        L.append(f'Source: "{pkg}\\*"; DestDir: "{{app}}"; Flags: ignoreversion recursesubdirs createallsubdirs')
+
+    L += ["", "[Icons]",
+          f'Name: "{{autoprograms}}\\{_iss(cfg.name)}"; Filename: "{{app}}\\{_iss(exe)}"',
+          f'Name: "{{autodesktop}}\\{_iss(cfg.name)}"; Filename: "{{app}}\\{_iss(exe)}"; Tasks: desktopicon']
+    if check_name:
+        L.append(f'Name: "{{autoprograms}}\\{_iss(check_name)}"; Filename: "{{app}}\\{_iss(check_name)}.exe"; '
+                 'Components: checktool')
+
+    L += ["", "[Run]",
+          f'Filename: "{{app}}\\{_iss(exe)}"; Description: "{{cm:LaunchProgram,{_iss(cfg.name)}}}"; '
+          'Flags: nowait postinstall skipifsilent']
+
+    path = cfg.generated_dir / "installer" / "setup.iss"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Inno Setup は BOM 付き UTF-8 を Unicode として読む
+    path.write_bytes(("\r\n".join(L) + "\r\n").encode("utf-8-sig"))
+    return path
+
+
+def make_installer(cfg: Config) -> None:
+    iscc = find_iscc()
+    if not iscc:
+        logger.warning("Inno Setup のコンパイラ (ISCC.exe) が見つからないので、インストーラは作りません "
+                       "(環境変数 ISCC で場所を指定できます)")
+        return
+    iss = gen_installer_iss(cfg)
+    cfg.dist_dir.mkdir(parents=True, exist_ok=True)
+    _run([iscc, "/Q", iss])
+    setup = cfg.dist_dir / f"{cfg.exe_name}-{cfg.version}-windows-{cfg.arch}-setup.exe"
+    authenticode_sign(cfg, [setup])
+    logger.info("wrote %s", setup)
+
 
 def cmd_package(cfg: Config) -> None:
     formats = cfg.raw.get("package", {}).get("formats", ["dir", "zip"])
@@ -320,9 +657,11 @@ def cmd_package(cfg: Config) -> None:
                 arc = Path(cfg.exe_name) / p.relative_to(cfg.package_dir)
                 zf.write(p, arc.as_posix())
         logger.info("wrote %s (%d files)", out, len(files))
+    if "installer" in formats:
+        make_installer(cfg)
     for f in formats:
-        if f not in ("dir", "zip"):
-            logger.warning("package format %r is not implemented yet", f)
+        if f not in ("dir", "zip", "installer"):
+            logger.warning("package.formats に知らない形式があります: %r", f)
 
 
 def cmd_clean(cfg: Config) -> None:
@@ -334,7 +673,7 @@ def cmd_clean(cfg: Config) -> None:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["all", "build", "stage", "package", "gen", "clean"])
+    ap.add_argument("command", choices=["all", "build", "stage", "sign", "package", "gen", "clean"])
     a = ap.parse_args()
     cfg = Config()
     if a.command == "gen":
@@ -344,6 +683,8 @@ def main() -> None:
         cmd_build(cfg)
     elif a.command == "stage":
         cmd_stage(cfg)
+    elif a.command == "sign":
+        cmd_sign(cfg)
     elif a.command == "package":
         cmd_package(cfg)
     elif a.command == "clean":
@@ -351,6 +692,7 @@ def main() -> None:
     elif a.command == "all":
         cmd_build(cfg)
         cmd_stage(cfg)
+        cmd_sign(cfg)
         cmd_package(cfg)
 
 
