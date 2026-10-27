@@ -1,0 +1,88 @@
+{
+    "comment": "サンプル: krkrz_dev のコアデモ (src/core/data) を Windows アプリとしてパッケージする",
+
+    "name": "krkrz Sample",
+    "version": "1.0.0",
+    "exeName": "krkrz-sample",
+    "variant": "sdl",
+    "arch": "x64",
+
+    "cmake": {
+        "buildType": "Release",
+        "options": {
+            "KRKRZ_USE_SJIS": "YES"
+        },
+        "pluginFolders": [
+            "${KRKRZ_BASE}/krkrz_dev/src/plugins"
+        ],
+        "plugins": [
+            "KAGParserEx", "clipfile", "csvParser", "getSample", "json",
+            "layerExAreaAverage", "layerExBTOA", "layerExImage", "layerExLongExposure",
+            "layerExRaster", "layerExVector", "lineParser", "minizip", "psdfile",
+            "saveStruct", "scriptsEx", "shrinkCopy", "krkr_richtext", "extrans",
+            "extNagano", "AlphaMovie", "expat", "layerExSave", "sigcheck",
+            "krkreffekseer", "krkrthreepp"
+        ],
+        "staticPlugins": []
+    },
+
+    "release": {
+        "comment": "リリーサ (krkrrelease) に渡す設定。空の値は変えない。版情報の FileVersion / ProductVersion は version から入る",
+        "icon": "",
+        "versionInfo": {
+            "FileDescription": "Kirikiri Z core demo",
+            "ProductName": "krkrz Sample",
+            "CompanyName": "",
+            "LegalCopyright": ""
+        },
+        "options": "",
+        "security": {},
+        "data": {
+            "comment": "mode: none (data は assetPack で置く) / copy (exe の隣に data.xp3) / bind (exe に結合)。copy / bind で source にフォルダを渡すと xp3 を作る",
+            "mode": "none",
+            "source": "",
+            "rpf": ""
+        },
+        "signKey": ""
+    },
+
+    "runtime": {
+        "comment": "angleDir: ANGLE の libEGL.dll / libGLESv2.dll / d3dcompiler_47.dll の置き場所。空なら環境変数 KRKRZ_ANGLE_DIR、それも無ければ krkrz_dev の plugin64/ (x86 は plugin/)",
+        "angleDir": ""
+    },
+
+    "saveData": {
+        "comment": "location: documents (マイドキュメント、既定) / appdata / exe (exe の隣 = 本体の既定)。folder の既定は name",
+        "location": "documents",
+        "folder": "krkrz-sample"
+    },
+
+    "assetPack": {
+        "baseFolder": "${PROJECT_DIR}",
+        "sources": [
+            {
+                "comment": "タイトル側の上書き用ファイル (先勝ち)",
+                "type": "mirror",
+                "from": "overlay",
+                "to": ""
+            },
+            {
+                "comment": "ゲームデータ。パッケージ直下の data/startup.tjs が自動検出される",
+                "type": "mirror",
+                "from": "${KRKRZ_BASE}/krkrz_dev/src/core/data",
+                "to": "data",
+                "exclude": ["**/*.bak", "**/*.psd"]
+            },
+            {
+                "comment": "xp3 アーカイブを置く場合 (data.xp3 は自動検出される)",
+                "type": "flatten",
+                "from": "archive",
+                "include": ["*.xp3"]
+            }
+        ]
+    },
+
+    "package": {
+        "formats": ["dir", "zip"]
+    }
+}
