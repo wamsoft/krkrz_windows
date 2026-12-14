@@ -113,6 +113,7 @@ krkrz_linux と同じく、このリポジトリは共通のビルドシステ�
 | `release.security` | セキュリティ設定 (`forcedataxp3` / `acceptfilenameargument` など。変える項目だけ書く) |
 | `release.data` | `mode`: `none` (データは `assetPack` で置く) / `copy` (exe の隣に data.xp3) / `bind` (exe に結合)。`copy` / `bind` で `source` にフォルダを渡すと xp3 を作ります (`rpf` でプロファイル) |
 | `release.signKey` | 吉里吉里の署名 (`.sig`) に使う秘密鍵。空なら署名しません |
+| `authenticode.keepPublishers` | Authenticode で署名し直さずに残す発行元 (署名した証明書の名前) の一覧。省略時は `["Microsoft Corporation", "Microsoft Windows"]` ([署名し直すファイル](#署名し直すファイル)) |
 | `runtime.angleDir` | ANGLE (`libEGL.dll` / `libGLESv2.dll` / `d3dcompiler_47.dll`) の置き場所。空なら環境変数 `KRKRZ_ANGLE_DIR`、それも無ければ krkrz_dev の `plugin64/`。見つからなければ警告して続けます |
 | `saveData` | **セーブデータの場所** ([セーブデータの場所](#セーブデータの場所)) |
 | `checkTool` | ファイル破損チェックツールの同梱 ([ファイル破損チェックツール](#ファイル破損チェックツール)) |
@@ -197,18 +198,152 @@ krkrz-sample/
 署名は 2 種類あり、`sign` (`all` では `stage` の後) で次の順に行います。
 
 1. **Authenticode** (Windows の «発行元» 表示・SmartScreen 用): パッケージの exe と DLL に `signtool` で署名します。
-   配布元がもう署名しているもの (`d3dcompiler_47.dll` など) は飛ばします。インストーラにも `package` で署名します
+   Microsoft が署名したもの (`d3dcompiler_47.dll` など) は残し、ほかは配布者の署名にします
+   ([署名し直すファイル](#署名し直すファイル))。インストーラにも `package` で署名します
 2. **吉里吉里の `.sig` の作り直し**: Authenticode で exe が書き換わるので、リリーサが作った `.sig` を作り直します
    (`release.signKey` を使います)
 
 証明書は設定ファイルに書かず、環境変数で渡します。どれも無ければ Authenticode は飛ばします。
 
+### 署名し直すファイル
+
+Authenticode の署名は上書きできるので、ほかの発行元が署名したファイルも配布者の署名に置き換えられます。
+`sign` はパッケージの exe と DLL を次のように扱います。
+
+| ファイル | 扱い |
+|---|---|
+| 署名が無い・壊れている | 署名する (リリーサが書き換えた exe は、元の署名が壊れているのでここに入ります) |
+| `authenticode.keepPublishers` の発行元が署名したもの (既定は Microsoft) | 残す |
+| 前回この `sign` で付けた署名 | 付け直さない (発行元を `build/windows/authenticode-publisher.txt` に記録しています) |
+| それ以外の発行元が署名したもの (吉里吉里の配布元が署名した本体・プラグインなど) | 配布者の署名に置き換える |
+
+Microsoft が配っている DLL は Microsoft の署名のままの方が信頼されるので残します。ほかの会社が署名した DLL を
+そのまま残したいとき (ストアの SDK の DLL など) は、その発行元を足します。発行元はファイルのプロパティの
+«デジタル署名» タブの署名者名、または `signtool verify /pa /v <ファイル>` の証明書チェーンの最後の
+«Issued to» です。
+
+```json
+"authenticode": {
+    "keepPublishers": ["Microsoft Corporation", "Microsoft Windows", "Valve Corp."]
+}
+```
+
+署名し直したファイルはログに «署名し直します: <ファイル> (元の署名: <発行元>)» と出ます。
+
 | 環境変数 | 意味 |
 |---|---|
+| `KRKRZ_SIGN_AZURE_METADATA` | Azure Artifact Signing の `metadata.json` ([Azure Artifact Signing で署名する](#azure-artifact-signing-で署名する))。これがあれば下の 2 つより優先します |
+| `KRKRZ_SIGN_AZURE_DLIB` | `Azure.CodeSigning.Dlib.dll` の場所 (省略時はクライアントツールの既定の場所から探します) |
 | `KRKRZ_SIGN_CERT` | 証明書ストアの証明書の拇印 (SHA1) |
 | `KRKRZ_SIGN_PFX` / `KRKRZ_SIGN_PFX_PASSWORD` | .pfx ファイルとそのパスワード (`KRKRZ_SIGN_CERT` が無いとき) |
-| `KRKRZ_SIGN_TIMESTAMP_URL` | タイムスタンプのサーバ (RFC 3161)。無いと証明書の期限が切れたときに署名が無効になります |
+| `KRKRZ_SIGN_TIMESTAMP_URL` | タイムスタンプのサーバ (RFC 3161)。無いと証明書の期限が切れたときに署名が無効になります。Azure のときは省略すると `http://timestamp.acs.microsoft.com` を使います |
 | `SIGNTOOL` | `signtool.exe` の場所 (省略時は PATH と Windows SDK から探します) |
+
+### Azure Artifact Signing で署名する
+
+Azure Artifact Signing (旧 Trusted Signing) は、証明書を手元に置かずに Azure 側で署名するサービスです。
+証明書は Microsoft が発行・更新し (有効期間は 3 日なのでタイムスタンプ必須)、署名のたびに Azure のログインで
+認証します。EV 証明書のような USB トークンが要らず、組織の本人確認を通せば月額の定額で使えます
+(Basic で月 9.99 米ドル・署名 5,000 回まで)。
+
+準備は `tools/azure_signing.py` (Azure CLI を呼ぶ補助スクリプト) で行います。組織で一度だけ行う
+**管理者の準備**と、署名する人が各自の PC で一度だけ行う**各自の準備**に分かれます。
+サブスクリプションやアカウント名はリポジトリに書かず、コマンドの引数と各自の PC の設定ファイルに置きます。
+
+#### 管理者の準備 (組織で一度だけ)
+
+前提: 有償の Azure サブスクリプションと、その Owner (またはロールを付けられる権限)、Azure CLI
+(`winget install -e --id Microsoft.AzureCLI`) と `az login`。
+
+1. 署名アカウントまで作ります。プロバイダ登録・CLI 拡張・リソースグループ・アカウント作成・自分への
+   «Artifact Signing Identity Verifier» ロールをまとめて行い、済んでいるものは飛ばします
+
+   ```powershell
+   python tools/azure_signing.py account -g <リソースグループ> -a <アカウント名> [-l japaneast] [--subscription <ID>]
+   ```
+
+   アカウントは後から別のサブスクリプションへ移せません。月額は作った月から日割りなしでかかります。
+2. 表示されたポータルの URL (署名アカウント → Identity validations) で、組織 → Public の本人確認を申請します。
+   審査は即日〜20 営業日ほどで、追加書類を求められることもあります
+   - 組織名は証明書の発行元 (CN / O) になり、住所の市区町村・都道府県 (L / S) も入ります。後から変えられないので、
+     申請前に «証明書のサブジェクトのプレビュー» で確かめます。審査は公的な記録と突き合わせるので、
+     商号変更・移転の前の情報が記録に残っていると古いまま通ることがあります
+   - 間違って通ったときは、正しい内容で本人確認を申請し直し (新しい登記事項証明書などを求められることがあります)、
+     通ったら証明書プロファイルを作り直します (Basic は種類ごとに 1 つなので、古いものを消してから
+     `profile` を新しい `--validation-id` で実行)。古い本人確認はポータルで消しておきます
+   - 確認メール (リンクの期限 7 日) を受けるので、個人ではなく部署の共有アドレスが無難です
+   - 本人確認には有効期限があり (60 日前に通知)、切れるとそれを使うプロファイルで署名できなくなります
+3. 審査が通ったら、Identity validation Id を控えて証明書プロファイルを作り、署名する人に
+   «Artifact Signing Certificate Profile Signer» ロールをプロファイル単位でまとめて付けます
+   (自分にも付きます。`--no-self` で外せます)
+
+   ```powershell
+   python tools/azure_signing.py profile -g <RG> -a <アカウント名> -p <プロファイル名> --validation-id <ID> `
+     --signer alice@example.com --signer group:CodeSign-Signers --signer sp:<CI のアプリ ID>
+   ```
+
+   人の出入りがあるなら Entra ID のグループに付けて、メンバーを出し入れするのが楽です。
+   最後に、各自が実行する `init` のコマンドが表示されるので、署名する人に渡します。
+
+#### 各自の準備 (署名する PC ごとに一度だけ)
+
+1. 道具を入れます: Visual Studio (Windows SDK の `signtool.exe` 10.0.22621 以降)、.NET 8 ランタイム (x64)、
+   クライアントツール (`winget install -e --id Microsoft.Azure.ArtifactSigningClientTools`)、Azure CLI
+2. `az login` (個人用と職場の Microsoft アカウントが同じメールアドレスで «Found multiple accounts» になるときは
+   `az config set core.enable_broker_on_windows=false` の後 `az login --tenant <テナント ID>`)
+3. 管理者から渡されたコマンドを実行します。道具・ログイン・ロールを確かめて、`%USERPROFILE%\.krkrz\artifact-signing.json`
+   (signtool に渡す metadata.json) を書きます
+
+   ```powershell
+   python tools/azure_signing.py init -g <RG> -a <アカウント名> -p <プロファイル名>
+   python tools/azure_signing.py check --file <試しに署名する exe>   # コピーに署名して検証まで
+   ```
+
+これで `python tools/krkrz_windows.py sign` (と `all` / インストーラの署名) が Azure で署名します。
+`KRKRZ_SIGN_CERT` などほかの指定が無いときに、上の設定ファイルを自動で使います
+(別の場所に置くなら `KRKRZ_SIGN_AZURE_METADATA` で指定)。
+
+metadata.json の中身は次のとおりです (Endpoint はアカウントのリージョンのもの)。
+`ExcludeCredentials` は使わない認証を試す待ち時間を省くためで、Azure CLI のログインと環境変数のサービス
+プリンシパルは残しています。
+
+```json
+{
+  "Endpoint": "https://jpe.codesigning.azure.net",
+  "CodeSigningAccountName": "<アカウント名>",
+  "CertificateProfileName": "<プロファイル名>",
+  "ExcludeCredentials": ["ManagedIdentityCredential", "WorkloadIdentityCredential",
+                         "SharedTokenCacheCredential", "VisualStudioCredential", "VisualStudioCodeCredential"]
+}
+```
+
+単体のファイルを手で署名するときは次のとおりです。
+
+```powershell
+signtool sign /fd sha256 /tr http://timestamp.acs.microsoft.com /td sha256 `
+  /dlib "$env:LOCALAPPDATA\Microsoft\MicrosoftArtifactSigningClientTools\Azure.CodeSigning.Dlib.dll" `
+  /dmdf "$env:USERPROFILE\.krkrz\artifact-signing.json" <ファイル>
+signtool verify /pa /v <ファイル>
+```
+
+CI では `az login` の代わりに、Signer ロールを付けたサービスプリンシパルを環境変数
+`AZURE_TENANT_ID` / `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET` で渡します。
+
+署名が `403 (Forbidden)` で失敗するときは、証明書プロファイルが無いか、Signer ロールが無い (付けた直後は
+反映まで数分かかり、グループの変更は再ログインが要ることがあります) かのどちらかです。
+
+**運用の注意**
+
+- 署名する人には Signer ロールだけを付けます (Owner / Contributor は不要)。ポータルの IAM で付けると
+  アカウント全体が範囲になるので、`profile` (プロファイル単位で付けます) を使います。担当を外すときは、
+  Entra のアカウントを消す前にロールを外します
+- Basic は署名が月 5,000 回まで (ファイル 1 つで 1 回、アカウント内の全プロファイルの合計)。
+  `sign` は残す DLL と自分が署名済みのものを飛ばしますが、`stage` からやり直すと全部署名し直しになるので、
+  プラグインが多いタイトルを何度も作り直すときは気にします
+- 自分たちが責任を持って配る物だけに署名します。他社の配布物への署名は規約違反です
+- 不正利用が分かったら、ポータルの証明書プロファイルで拇印から証明書を失効させます (CLI 不可・取り消し不可。
+  失効日時より後の署名だけが無効になる)
+- クライアントツールの更新: `winget upgrade -e --id Microsoft.Azure.ArtifactSigningClientTools`
 
 ## xp3 アーカイブ
 

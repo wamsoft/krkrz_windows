@@ -114,6 +114,7 @@ The file at the repository root is both the sample and the template.
 | `release.security` | Security settings (`forcedataxp3` / `acceptfilenameargument` and so on; list only what you change) |
 | `release.data` | `mode`: `none` (place data with `assetPack`) / `copy` (data.xp3 next to the exe) / `bind` (appended to the exe). With `copy` / `bind`, passing a folder in `source` creates the xp3 (`rpf` selects the profile) |
 | `release.signKey` | The private key for Kirikiri signatures (`.sig`). Empty means no signing |
+| `authenticode.keepPublishers` | Publishers (names of the signing certificates) whose Authenticode signatures are kept instead of re-signed. Default `["Microsoft Corporation", "Microsoft Windows"]` ([Which files are re-signed](#which-files-are-re-signed)) |
 | `runtime.angleDir` | Where ANGLE (`libEGL.dll` / `libGLESv2.dll` / `d3dcompiler_47.dll`) is. If empty, the environment variable `KRKRZ_ANGLE_DIR`, then `plugin64/` in krkrz_dev. If not found, a warning is shown and the build continues |
 | `saveData` | **Where save data goes** (see [Save data location](#save-data-location)) |
 | `checkTool` | Bundling the file corruption check tool (see [File corruption check tool](#file-corruption-check-tool)) |
@@ -199,20 +200,151 @@ With `installer` in `package.formats`, an installer is made with Inno Setup
 There are two kinds of signatures. `sign` (in `all`, after `stage`) applies them in this order.
 
 1. **Authenticode** (the "publisher" shown by Windows, SmartScreen): the package's exe and DLL files are signed with
-   `signtool`. Files the vendor has already signed (such as `d3dcompiler_47.dll`) are skipped. The installer is
-   also signed, in `package`
+   `signtool`. Files Microsoft signed (such as `d3dcompiler_47.dll`) are kept; the rest get the distributor's
+   signature ([Which files are re-signed](#which-files-are-re-signed)). The installer is also signed, in `package`
 2. **Remaking the Kirikiri `.sig` files**: Authenticode rewrites the exe, so the `.sig` files made by the releaser are
    made again (with `release.signKey`)
 
 The certificate is not written in the settings file but passed through environment variables. Without any of them,
 Authenticode signing is skipped.
 
+### Which files are re-signed
+
+Authenticode signatures can be replaced, so files signed by other publishers can carry the distributor's signature
+instead. `sign` treats the package's exe and DLL files as follows.
+
+| File | Handling |
+|---|---|
+| Unsigned or with a broken signature | Signed (an exe rewritten by the releaser lands here, as its original signature is broken) |
+| Signed by a publisher in `authenticode.keepPublishers` (Microsoft by default) | Kept |
+| Signed by this `sign` last time | Not signed again (the publisher is recorded in `build/windows/authenticode-publisher.txt`) |
+| Signed by any other publisher (such as the engine and plugins signed by the Kirikiri distributor) | Replaced with the distributor's signature |
+
+DLLs that Microsoft distributes are better trusted with Microsoft's signature, so they are kept. To keep other
+companies' signed DLLs as they are (such as a store SDK's DLL), add their publisher. The publisher is the signer name
+in the file's Properties → Digital Signatures tab, or the last "Issued to" in the certificate chain shown by
+`signtool verify /pa /v <file>`.
+
+```json
+"authenticode": {
+    "keepPublishers": ["Microsoft Corporation", "Microsoft Windows", "Valve Corp."]
+}
+```
+
+Re-signed files are logged as "署名し直します: <file> (元の署名: <publisher>)".
+
 | Environment variable | Meaning |
 |---|---|
+| `KRKRZ_SIGN_AZURE_METADATA` | The `metadata.json` for Azure Artifact Signing ([Signing with Azure Artifact Signing](#signing-with-azure-artifact-signing)). Takes precedence over the two below |
+| `KRKRZ_SIGN_AZURE_DLIB` | Where `Azure.CodeSigning.Dlib.dll` is (by default it is looked up in the client tools' install folder) |
 | `KRKRZ_SIGN_CERT` | Thumbprint (SHA1) of a certificate in the certificate store |
 | `KRKRZ_SIGN_PFX` / `KRKRZ_SIGN_PFX_PASSWORD` | A .pfx file and its password (when `KRKRZ_SIGN_CERT` is not set) |
-| `KRKRZ_SIGN_TIMESTAMP_URL` | The timestamp server (RFC 3161). Without it, signatures become invalid when the certificate expires |
+| `KRKRZ_SIGN_TIMESTAMP_URL` | The timestamp server (RFC 3161). Without it, signatures become invalid when the certificate expires. With Azure, `http://timestamp.acs.microsoft.com` is used when omitted |
 | `SIGNTOOL` | Where `signtool.exe` is (by default it is looked up on PATH and in the Windows SDK) |
+
+### Signing with Azure Artifact Signing
+
+Azure Artifact Signing (formerly Trusted Signing) signs on the Azure side, so no certificate is kept locally.
+Microsoft issues and renews the certificate (valid for 3 days, so a timestamp is required), and each signing
+authenticates with your Azure login. No USB token is needed as with EV certificates; once the organization passes
+identity validation, it is a flat monthly fee (Basic: USD 9.99 a month, up to 5,000 signatures).
+
+Setup is done with `tools/azure_signing.py` (a helper that drives the Azure CLI). It has an **administrator setup**
+done once per organization and a **per-user setup** done once on each signing PC. The subscription and account names
+are not written in the repository; they are passed as arguments and kept in a settings file on each PC.
+
+#### Administrator setup (once per organization)
+
+Prerequisites: a paid Azure subscription and its Owner (or someone who can assign roles), the Azure CLI
+(`winget install -e --id Microsoft.AzureCLI`) and `az login`.
+
+1. Create everything up to the signing account. This registers the resource provider, adds the CLI extension, creates
+   the resource group and the account, and gives you the "Artifact Signing Identity Verifier" role; steps already
+   done are skipped
+
+   ```powershell
+   python tools/azure_signing.py account -g <resource-group> -a <account> [-l japaneast] [--subscription <ID>]
+   ```
+
+   An account cannot be moved to another subscription later. The monthly fee starts in the month of creation and is not prorated.
+2. At the portal URL it prints (signing account → Identity validations), request Organization → Public validation.
+   Review takes from the same day up to about 20 business days, and extra documents may be requested
+   - The organization name becomes the certificate's publisher (CN / O), and the address's city and state (L / S) are
+     included too. They cannot be changed later, so check "certificate subject preview" before submitting. The review
+     matches public records, so a name or address from before a change may still pass if the records are outdated
+   - If it passed with wrong details, request validation again with the correct ones (current registry documents may
+     be required), then recreate the certificate profile once approved (Basic allows one per type, so delete the old one
+     and run `profile` with the new `--validation-id`). Delete the old validation in the portal
+   - Confirmation mails (links valid for 7 days) are sent; a shared department address is safer than a personal one
+   - Validation expires (a reminder comes 60 days before); after that, profiles using it can no longer sign
+3. Once approved, note the Identity validation Id, create the certificate profile, and give the signers the
+   "Artifact Signing Certificate Profile Signer" role on that profile in one go (you get it too; `--no-self` skips that)
+
+   ```powershell
+   python tools/azure_signing.py profile -g <RG> -a <account> -p <profile> --validation-id <ID> `
+     --signer alice@example.com --signer group:CodeSign-Signers --signer sp:<CI app ID>
+   ```
+
+   With changing members, granting the role to an Entra ID group and editing its members is easiest.
+   At the end it prints the `init` command for signers to run.
+
+#### Per-user setup (once on each signing PC)
+
+1. Install the tools: Visual Studio (`signtool.exe` from the Windows SDK, 10.0.22621 or later), the .NET 8 runtime (x64),
+   the client tools (`winget install -e --id Microsoft.Azure.ArtifactSigningClientTools`) and the Azure CLI
+2. `az login` (if it fails with "Found multiple accounts" because a personal and a work Microsoft account share the
+   address, run `az config set core.enable_broker_on_windows=false` and then `az login --tenant <tenant-id>`)
+3. Run the command the administrator gave you. It checks the tools, login and role, and writes
+   `%USERPROFILE%\.krkrz\artifact-signing.json` (the metadata.json passed to signtool)
+
+   ```powershell
+   python tools/azure_signing.py init -g <RG> -a <account> -p <profile>
+   python tools/azure_signing.py check --file <exe to try>   # signs a copy and verifies it
+   ```
+
+Now `python tools/krkrz_windows.py sign` (and `all` / the installer signing) signs with Azure. The settings file above
+is used automatically when nothing else such as `KRKRZ_SIGN_CERT` is set (point `KRKRZ_SIGN_AZURE_METADATA` at it if
+you keep it elsewhere).
+
+The metadata.json looks like this (the Endpoint is the account's region). `ExcludeCredentials` skips the waits for
+unused authentication methods; the Azure CLI login and a service principal in environment variables remain.
+
+```json
+{
+  "Endpoint": "https://jpe.codesigning.azure.net",
+  "CodeSigningAccountName": "<account>",
+  "CertificateProfileName": "<profile>",
+  "ExcludeCredentials": ["ManagedIdentityCredential", "WorkloadIdentityCredential",
+                         "SharedTokenCacheCredential", "VisualStudioCredential", "VisualStudioCodeCredential"]
+}
+```
+
+To sign a single file by hand:
+
+```powershell
+signtool sign /fd sha256 /tr http://timestamp.acs.microsoft.com /td sha256 `
+  /dlib "$env:LOCALAPPDATA\Microsoft\MicrosoftArtifactSigningClientTools\Azure.CodeSigning.Dlib.dll" `
+  /dmdf "$env:USERPROFILE\.krkrz\artifact-signing.json" <file>
+signtool verify /pa /v <file>
+```
+
+In CI, instead of `az login`, pass a service principal that has the Signer role through the environment variables
+`AZURE_TENANT_ID` / `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET`.
+
+If signing fails with `403 (Forbidden)`, either the certificate profile does not exist or the Signer role is missing
+(a new assignment takes a few minutes, and group changes may need a fresh login).
+
+**Operational notes**
+
+- Give signers only the Signer role (no Owner / Contributor). Granting it in the portal's IAM scopes it to the whole
+  account, so use `profile` (it grants per profile). When someone leaves, remove the role before deleting their Entra account
+- Basic allows 5,000 signatures a month (one per file, summed over all profiles in the account). `sign` skips kept DLLs
+  and those it already signed, but redoing `stage` means signing everything again, so keep it in mind when rebuilding
+  a title with many plugins repeatedly
+- Sign only what you distribute and are responsible for; signing other parties' files violates the terms
+- If misuse is found, revoke the certificate by its thumbprint in the portal's certificate profile (portal only,
+  irreversible; only signatures made after the revocation time become invalid)
+- Updating the client tools: `winget upgrade -e --id Microsoft.Azure.ArtifactSigningClientTools`
 
 ## xp3 archives
 

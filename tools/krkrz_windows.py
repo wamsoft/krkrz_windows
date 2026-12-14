@@ -23,6 +23,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -377,25 +378,68 @@ def find_signtool():
     return None
 
 
+AZURE_TIMESTAMP_URL = "http://timestamp.acs.microsoft.com"
+
+
+def default_azure_metadata() -> Path:
+    """tools/azure_signing.py init が書く metadata.json の既定の場所 (各自の PC に一つ)。"""
+    return Path.home() / ".krkrz" / "artifact-signing.json"
+
+
+def find_azure_dlib():
+    """Azure Artifact Signing (旧 Trusted Signing) の signtool 用 Dlib。
+    環境変数 KRKRZ_SIGN_AZURE_DLIB → クライアントツールの既定の場所 (winget の
+    Microsoft.Azure.ArtifactSigningClientTools / 旧 TrustedSigningClientTools)。"""
+    if os.environ.get("KRKRZ_SIGN_AZURE_DLIB"):
+        p = Path(os.environ["KRKRZ_SIGN_AZURE_DLIB"])
+        return p if p.is_file() else None
+    base = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft"
+    for d in ("MicrosoftArtifactSigningClientTools", "MicrosoftTrustedSigningClientTools"):
+        for p in (base / d / "Azure.CodeSigning.Dlib.dll", base / d / "bin" / "x64" / "Azure.CodeSigning.Dlib.dll"):
+            if p.is_file():
+                return p
+    return None
+
+
 def authenticode_args():
     """環境変数の証明書の指定 → signtool sign の引数。指定が無ければ None。
 
-    KRKRZ_SIGN_CERT          証明書ストアの拇印 (SHA1)
-    KRKRZ_SIGN_PFX           .pfx ファイル (KRKRZ_SIGN_PFX_PASSWORD でパスワード)
-    KRKRZ_SIGN_TIMESTAMP_URL タイムスタンプ (RFC 3161) のサーバ。無いと証明書の期限切れで署名が無効になる
+    KRKRZ_SIGN_AZURE_METADATA Azure Artifact Signing の metadata.json (Endpoint / アカウント名 / 証明書プロファイル名)。
+                              認証は Azure CLI のログイン等 (DefaultAzureCredential) を使う。
+                              どれも指定が無く default_azure_metadata() があればそれを使う
+    KRKRZ_SIGN_AZURE_DLIB     Azure.CodeSigning.Dlib.dll の場所 (省略時はクライアントツールの既定の場所)
+    KRKRZ_SIGN_CERT           証明書ストアの拇印 (SHA1)
+    KRKRZ_SIGN_PFX            .pfx ファイル (KRKRZ_SIGN_PFX_PASSWORD でパスワード)
+    KRKRZ_SIGN_TIMESTAMP_URL  タイムスタンプ (RFC 3161) のサーバ。無いと証明書の期限切れで署名が無効になる
+                              (Azure のときは省略時に Microsoft のサーバを使う)
     """
+    azure = os.environ.get("KRKRZ_SIGN_AZURE_METADATA")
     thumb = os.environ.get("KRKRZ_SIGN_CERT")
     pfx = os.environ.get("KRKRZ_SIGN_PFX")
-    if not thumb and not pfx:
-        return None
+    if not azure and not thumb and not pfx:
+        if not default_azure_metadata().is_file():
+            return None
+        azure = str(default_azure_metadata())
+        logger.info("Azure Artifact Signing の設定を使います: %s", azure)
     args = ["sign", "/fd", "sha256", "/q"]
-    if thumb:
+    ts = os.environ.get("KRKRZ_SIGN_TIMESTAMP_URL")
+    if azure:
+        if not Path(azure).is_file():
+            sys.exit(f"KRKRZ_SIGN_AZURE_METADATA のファイルがありません: {azure}")
+        dlib = find_azure_dlib()
+        if not dlib:
+            sys.exit("Azure Artifact Signing の Dlib (Azure.CodeSigning.Dlib.dll) が見つかりません "
+                     "(winget install -e --id Microsoft.Azure.ArtifactSigningClientTools で入れるか、"
+                     "KRKRZ_SIGN_AZURE_DLIB で場所を指定してください)")
+        args += ["/dlib", str(dlib), "/dmdf", azure]
+        # Azure の証明書は 3 日しか有効でないので、タイムスタンプが無いとすぐ無効になる
+        ts = ts or AZURE_TIMESTAMP_URL
+    elif thumb:
         args += ["/sha1", thumb]
     else:
         args += ["/f", pfx]
         if os.environ.get("KRKRZ_SIGN_PFX_PASSWORD"):
             args += ["/p", os.environ["KRKRZ_SIGN_PFX_PASSWORD"]]
-    ts = os.environ.get("KRKRZ_SIGN_TIMESTAMP_URL")
     if ts:
         args += ["/tr", ts, "/td", "sha256"]
     else:
@@ -404,11 +448,55 @@ def authenticode_args():
     return args
 
 
-def _signed_by_trusted(signtool: Path, f: Path) -> bool:
-    """信頼された署名がもう付いているか (d3dcompiler_47.dll など配布元が署名したもの)。"""
-    r = subprocess.run([str(signtool), "verify", "/pa", "/q", str(f)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return r.returncode == 0
+# 既定で残す発行元 (署名した証明書の CN)。d3dcompiler_47.dll など Microsoft が配っているもの
+DEFAULT_KEEP_PUBLISHERS = ["Microsoft Corporation", "Microsoft Windows"]
+
+
+def signer_publisher(signtool: Path, f: Path):
+    """信頼された署名があれば、署名した証明書 (チェーンの末端) の CN を返す。署名が無い / 無効なら None。
+
+    証明書チェーンはルートから順に並ぶ。Azure Artifact Signing の署名もルートは Microsoft なので、
+    チェーンではなく末端で見分ける。"""
+    r = subprocess.run([str(signtool), "verify", "/pa", "/v", str(f)],
+                       capture_output=True, text=True, errors="replace")
+    if r.returncode != 0:
+        return None
+    chain = r.stdout.split("Signing Certificate Chain:", 1)[-1]
+    chain = re.split(r"The signature is timestamped|File is not timestamped|Successfully verified", chain)[0]
+    issued = re.findall(r"Issued to: (.+)", chain)
+    return issued[-1].strip() if issued else ""
+
+
+def _own_publisher_file(cfg: Config) -> Path:
+    """前回この手順で署名した発行元の記録 (sign をやり直したときに同じ署名を付け直さないため)。"""
+    return cfg.out_dir / "authenticode-publisher.txt"
+
+
+def select_sign_targets(cfg: Config, signtool: Path, files: list) -> list:
+    """署名するファイルを選ぶ。
+
+    - 署名が無い / 無効 → 署名する
+    - authenticode.keepPublishers の発行元が署名したもの → 残す (既定は Microsoft)
+    - 前回この手順で付けた署名 → 付け直さない
+    - それ以外の発行元の署名 (吉里吉里の配布元が署名したプラグインなど) → 配布者の署名に置き換える
+    """
+    keep = cfg.raw.get("authenticode", {}).get("keepPublishers", DEFAULT_KEEP_PUBLISHERS)
+    keep = {k.lower() for k in keep}
+    own_file = _own_publisher_file(cfg)
+    own = own_file.read_text(encoding="utf-8").strip().lower() if own_file.is_file() else None
+    targets = []
+    for f in files:
+        pub = signer_publisher(signtool, f)
+        if pub is None:
+            targets.append(f)
+        elif pub.lower() in keep:
+            logger.debug("keep: %s (%s)", f.name, pub)
+        elif own and pub.lower() == own:
+            logger.debug("already signed: %s", f.name)
+        else:
+            logger.info("署名し直します: %s (元の署名: %s)", f.name, pub)
+            targets.append(f)
+    return targets
 
 
 def _unshare(f: Path) -> None:
@@ -428,7 +516,7 @@ def authenticode_sign(cfg: Config, files: list) -> bool:
     if not signtool:
         sys.exit("Authenticode の証明書が指定されていますが signtool.exe が見つかりません "
                  "(Windows SDK を入れるか、環境変数 SIGNTOOL で場所を指定してください)")
-    targets = [f for f in files if not _signed_by_trusted(signtool, f)]
+    targets = select_sign_targets(cfg, signtool, files)
     if not targets:
         return True
     for f in targets:
@@ -438,6 +526,9 @@ def authenticode_sign(cfg: Config, files: list) -> bool:
     logger.info("run: %s %s (%d files)", signtool, " ".join(shown), len(targets))
     for i in range(0, len(targets), 50):
         subprocess.run([str(signtool)] + args + [str(f) for f in targets[i:i + 50]], check=True)
+    pub = signer_publisher(signtool, targets[0])
+    if pub:
+        _own_publisher_file(cfg).write_text(pub + "\n", encoding="utf-8")
     return True
 
 
@@ -462,7 +553,7 @@ def cmd_sign(cfg: Config) -> None:
         sys.exit("package フォルダがありません。先に stage を実行してください")
     files = sorted(p for p in cfg.package_dir.rglob("*") if p.suffix.lower() in (".exe", ".dll"))
     if not authenticode_sign(cfg, files):
-        logger.info("Authenticode の証明書 (KRKRZ_SIGN_CERT / KRKRZ_SIGN_PFX) が無いので署名しません")
+        logger.info("Authenticode の証明書 (KRKRZ_SIGN_AZURE_METADATA / KRKRZ_SIGN_CERT / KRKRZ_SIGN_PFX) が無いので署名しません")
         return
     # exe を書き換えたので、吉里吉里の .sig を作り直す (順序は Authenticode → .sig)
     resign_kirikiri(cfg)
